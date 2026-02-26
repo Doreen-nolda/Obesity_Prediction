@@ -1,464 +1,862 @@
-# app.py
-import os
-import glob
-import pandas as pd
-import numpy as np
-import streamlit as st
+"""
+app.py — Professional Streamlit UI (Drop-in)
+--------------------------------------------
+Improvements included:
+1) Clickable + colorful navigation tiles (real "buttons" that switch pages)
+2) KPI cards with strong contrast + professional layout
+3) Keeps UI separate from pipeline code (optional pipeline runner supported)
 
+Notes:
+- This UI will work even if you don't have a saved model yet.
+- If you later save `artifacts/best_model.pkl` + `artifacts/model_metadata.json`,
+  you can wire the What-If page to use your true best model.
+
+Run:
+  streamlit run app.py
+"""
+
+import os
+import json
+from dataclasses import dataclass
+from typing import List, Dict, Optional, Tuple, Any
+
+import numpy as np
+import pandas as pd
+import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
-import pydeck as pdk
 
-from pipeline_obesity import Config, run_pipeline
+# ------------------------------------------------------------
+# OPTIONAL: Import your pipeline (keep separate from UI)
+# ------------------------------------------------------------
+PIPELINE_AVAILABLE = False
+try:
+    import pipeline_obesity  # your file: pipeline_obesity.py
+    PIPELINE_AVAILABLE = hasattr(pipeline_obesity, "run_pipeline")
+except Exception:
+    PIPELINE_AVAILABLE = False
 
 
-# ----------------------------
-# Page config + styling
-# ----------------------------
+# ============================================================
+# Config
+# ============================================================
+@dataclass
+class AppConfig:
+    default_data_path: str = "/Users/doreennoldajehu-appiah/Desktop/4TH_PAPER_2026/Data_Study_MetalsDor.csv"
+    default_out_dir: str = "/Users/doreennoldajehu-appiah/Desktop/4TH_PAPER_2026"
+
+    id_col: str = "DrEOG_ID"
+    target_col: str = "OBESITY_CrudePrev"
+
+    # Coordinates (UTM preferred)
+    x_utm: str = "X_UTM"
+    y_utm: str = "Y_UTM"
+    lat: str = "Lat"
+    lon: str = "Long"
+
+    # Output folder conventions
+    figures_dir: str = "figures"
+    summary_all_csv: str = "model_summary_ALL.csv"
+    summary_sklearn_csv: str = "model_summary_sklearn.csv"
+    preds_csv: str = "cv_predictions_sklearn.csv"
+
+    # Optional model artifacts (recommended if you want true What-If)
+    artifacts_dir: str = "artifacts"
+    best_model_pkl: str = "best_model.pkl"
+    model_metadata_json: str = "model_metadata.json"
+
+
+CFG = AppConfig()
+
+BASE_FEATURES = [
+    "Home_Value_on_Zillow__",
+    "Taxable_Home_value",
+    "Year_House_built",
+    "Pb", "Cd", "Zn", "Se", "Cu",
+    "Percent_Soil_Clay",
+    "Percent_Soil_ Silt",   # your column has this space
+    "Percent_Soil_Sand",
+    "Soil_pH",
+    "soil_organic_matter",
+    "Distance_to_Airport_in_Meters",
+    "Distance_to_Nearest_Street__in_Meters",
+    "Distance_to_Major_Roads_in_meters",
+    "Population_Density__per_sq__mile_",
+    "Proportion_White",
+    "Proportion_Black",
+    "Proportion_American_Indian",
+    "Proportion_Hispanic_or_Latino",
+    "Existing_Vegetation_Type_2010",
+    "Soil_Symbol",
+]
+
+
+# ============================================================
+# Page setup + UI styling
+# ============================================================
 st.set_page_config(
-    page_title="Census-Tract Obesity Prediction Dashboard",
-    page_icon="📍",
+    page_title="Census-Tract Obesity Prediction",
+    page_icon="🧭",
     layout="wide",
 )
 
 CUSTOM_CSS = """
 <style>
-/* Make it look more "product-like" */
-.block-container { padding-top: 1.2rem; padding-bottom: 2rem; }
-h1, h2, h3 { letter-spacing: -0.02em; }
-[data-testid="stSidebar"] { padding-top: 1rem; }
-.kpi-card {
-  border: 1px solid rgba(49, 51, 63, 0.15);
-  border-radius: 14px;
-  padding: 14px 14px 10px 14px;
-  background: white;
+
+/* =========================================================
+   BACKGROUND
+========================================================= */
+[data-testid="stAppViewContainer"]{
+  background:
+    radial-gradient(1100px 700px at 18% 10%, rgba(239,68,68,0.14), transparent 55%),
+    radial-gradient(1000px 650px at 80% 18%, rgba(56,189,248,0.14), transparent 55%),
+    radial-gradient(900px 600px at 50% 90%, rgba(34,197,94,0.08), transparent 60%),
+    linear-gradient(180deg, #0b1220 0%, #070b13 100%);
+  color: #e5e7eb;
 }
-.small-muted { color: rgba(49, 51, 63, 0.7); font-size: 0.9rem; }
-hr { margin: 1rem 0; }
+
+/* =========================================================
+   SIDEBAR
+========================================================= */
+section[data-testid="stSidebar"]{
+  background: linear-gradient(180deg, rgba(17,24,39,0.98), rgba(17,24,39,0.85));
+  border-right: 1px solid rgba(255,255,255,0.06);
+}
+section[data-testid="stSidebar"] *{
+  color: #e5e7eb;
+}
+
+/* =========================================================
+   TYPOGRAPHY
+========================================================= */
+h1, h2, h3{
+  letter-spacing: -0.02em;
+}
+
+.small-muted{
+  color: rgba(229,231,235,0.75);
+  font-size: 0.95rem;
+}
+
+.chip{
+  display:inline-block;
+  padding: 4px 10px;
+  border-radius: 999px;
+  font-size: 0.78rem;
+  border: 1px solid rgba(255,255,255,0.12);
+  background: rgba(255,255,255,0.06);
+  color: rgba(229,231,235,0.84);
+  margin-right: 6px;
+}
+
+/* =========================================================
+   KPI CARDS (PROFESSIONAL + HIGH CONTRAST)
+========================================================= */
+.card{
+  background: rgba(255,255,255,0.08);
+  border: 1px solid rgba(255,255,255,0.14);
+  border-radius: 20px;
+  padding: 18px 18px;
+  box-shadow: 0 14px 40px rgba(0,0,0,0.28);
+  transition: transform 0.08s ease;
+}
+
+.card:hover{
+  transform: translateY(-2px);
+}
+
+.card-title{
+  font-size: 0.92rem;
+  font-weight: 700;
+  color: rgba(229,231,235,0.78);
+  margin-bottom: 6px;
+}
+
+.card-value{
+  font-size: 1.85rem;   
+  font-weight: 900;
+  color: rgba(255,255,255,0.96);
+  line-height: 1.05;
+}
+
+.card-foot{
+  font-size: 0.86rem;
+  color: rgba(229,231,235,0.65);
+  margin-top: 8px;
+}
+
+/* =========================================================
+   PRIMARY BUTTON
+========================================================= */
+div.stButton > button{
+  background: linear-gradient(90deg, #ef4444, #f97316);
+  border: 0 !important;
+  color: white !important;
+  font-weight: 900 !important;
+  border-radius: 14px !important;
+  padding: 0.65rem 1rem !important;
+  transition: transform .10s ease, filter .10s ease;
+}
+
+div.stButton > button:hover{
+  filter: brightness(1.08);
+  transform: translateY(-1px);
+}
+
+/* =========================================================
+   CLICKABLE NAVIGATION TILES
+========================================================= */
+.tile-btn > button{
+  width: 100%;
+  text-align: left;
+  background: rgba(255,255,255,0.06) !important;
+  border: 1px solid rgba(255,255,255,0.14) !important;
+  border-radius: 18px !important;
+  padding: 16px 16px !important;
+  color: rgba(255,255,255,0.92) !important;
+  font-weight: 900 !important;
+  box-shadow: 0 12px 34px rgba(0,0,0,0.25);
+  transition: transform .12s ease, filter .12s ease, border-color .12s ease;
+  white-space: normal !important;
+  line-height: 1.2;
+}
+
+.tile-btn > button:hover{
+  transform: translateY(-3px);
+  filter: brightness(1.08);
+  border-color: rgba(255,255,255,0.28) !important;
+}
+
+/* Subtitle inside tile */
+.tile-sub{
+  display:block;
+  font-weight:700;
+  opacity:0.85;
+  margin-top:6px;
+  font-size:0.88rem;
+}
+
+/* Color Accents */
+.tile-red  > button{ background: linear-gradient(135deg, rgba(239,68,68,0.25), rgba(255,255,255,0.05)) !important; }
+.tile-blue > button{ background: linear-gradient(135deg, rgba(56,189,248,0.25), rgba(255,255,255,0.05)) !important; }
+.tile-green> button{ background: linear-gradient(135deg, rgba(34,197,94,0.22), rgba(255,255,255,0.05)) !important; }
+.tile-amber> button{ background: linear-gradient(135deg, rgba(245,158,11,0.25), rgba(255,255,255,0.05)) !important; }
+
+/* =========================================================
+   PLOT CONTAINERS
+========================================================= */
+.plot-frame{
+  background: rgba(255,255,255,0.04);
+  border: 1px solid rgba(255,255,255,0.10);
+  border-radius: 16px;
+  padding: 10px;
+}
+
 </style>
 """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
+/* Make these three specific buttons look like colorful tiles */
+button[aria-label="🗺️ Spatial blocks"]{
+  width: 100% !important;
+  text-align: left !important;
+  background: linear-gradient(135deg, rgba(56,189,248,0.28), rgba(255,255,255,0.06)) !important;
+  border: 1px solid rgba(255,255,255,0.18) !important;
+  border-radius: 18px !important;
+  padding: 16px 16px !important;
+  font-weight: 900 !important;
+  box-shadow: 0 12px 34px rgba(0,0,0,0.25) !important;
+}
 
-# ----------------------------
-# Helpers
-# ----------------------------
+button[aria-label="📊 Model performance"]{
+  width: 100% !important;
+  text-align: left !important;
+  background: linear-gradient(135deg, rgba(245,158,11,0.30), rgba(255,255,255,0.06)) !important;
+  border: 1px solid rgba(255,255,255,0.18) !important;
+  border-radius: 18px !important;
+  padding: 16px 16px !important;
+  font-weight: 900 !important;
+  box-shadow: 0 12px 34px rgba(0,0,0,0.25) !important;
+}
+
+button[aria-label="🎛️ What-if simulator"]{
+  width: 100% !important;
+  text-align: left !important;
+  background: linear-gradient(135deg, rgba(34,197,94,0.26), rgba(255,255,255,0.06)) !important;
+  border: 1px solid rgba(255,255,255,0.18) !important;
+  border-radius: 18px !important;
+  padding: 16px 16px !important;
+  font-weight: 900 !important;
+  box-shadow: 0 12px 34px rgba(0,0,0,0.25) !important;
+}
+
+/* Hover effect */
+button[aria-label="🗺️ Spatial blocks"]:hover,
+button[aria-label="📊 Model performance"]:hover,
+button[aria-label="🎛️ What-if simulator"]:hover{
+  transform: translateY(-2px);
+  filter: brightness(1.08);
+  border-color: rgba(255,255,255,0.30) !important;
+}
+
+
+# ============================================================
+# Helper functions
+# ============================================================
+def first_existing_col(df: pd.DataFrame, candidates: List[str]) -> Optional[str]:
+    for c in candidates:
+        if c in df.columns:
+            return c
+    return None
+
+
 @st.cache_data(show_spinner=False)
-def load_csv(path: str) -> pd.DataFrame:
+def load_data(path: str) -> pd.DataFrame:
     return pd.read_csv(path)
 
-def safe_read(path: str) -> pd.DataFrame | None:
-    try:
-        if os.path.exists(path):
-            return load_csv(path)
-    except Exception:
-        return None
-    return None
 
-def list_pngs(fig_dir: str) -> list[str]:
-    if not fig_dir or not os.path.isdir(fig_dir):
-        return []
-    files = sorted(glob.glob(os.path.join(fig_dir, "*.png")))
-    return files
-
-def kpi(label: str, value: str, note: str = ""):
+def metric_card(title: str, value: str, foot: str = "") -> None:
     st.markdown(
         f"""
-        <div class="kpi-card">
-          <div class="small-muted">{label}</div>
-          <div style="font-size: 1.6rem; font-weight: 700; margin-top: 4px;">{value}</div>
-          <div class="small-muted" style="margin-top: 6px;">{note}</div>
+        <div class="card">
+          <div class="card-title">{title}</div>
+          <div class="card-value">{value}</div>
+          <div class="card-foot">{foot}</div>
         </div>
         """,
-        unsafe_allow_html=True
+        unsafe_allow_html=True,
     )
 
-def find_first_existing(paths: list[str]) -> str:
-    for p in paths:
-        if p and os.path.exists(p):
-            return p
-    return ""
 
-def load_predictions(out_dir: str) -> pd.DataFrame | None:
-    # load all fold predictions (sklearn + torch) if present
-    parts = []
+def load_pipeline_outputs(out_dir: str) -> Tuple[Optional[pd.DataFrame], Optional[pd.DataFrame]]:
+    summary = None
+    preds = None
 
-    sk_dir = os.path.join(out_dir, "fold_predictions")
-    if os.path.isdir(sk_dir):
-        for f in glob.glob(os.path.join(sk_dir, "*.csv")):
-            d = safe_read(f)
-            if d is not None and {"y_true", "y_pred"}.issubset(d.columns):
-                if "model" not in d.columns:
-                    d["model"] = os.path.basename(f).split("_fold")[0]
-                parts.append(d)
+    p_all = os.path.join(out_dir, CFG.summary_all_csv)
+    p_skl = os.path.join(out_dir, CFG.summary_sklearn_csv)
+    p_pred = os.path.join(out_dir, CFG.preds_csv)
 
-    torch_dir = os.path.join(out_dir, "torch_models_light", "fold_predictions")
-    if os.path.isdir(torch_dir):
-        for f in glob.glob(os.path.join(torch_dir, "*.csv")):
-            d = safe_read(f)
-            if d is not None and {"y_true", "y_pred"}.issubset(d.columns):
-                if "model" not in d.columns:
-                    d["model"] = os.path.basename(f).split("_fold")[0]
-                parts.append(d)
+    if os.path.exists(p_all):
+        summary = pd.read_csv(p_all)
+    elif os.path.exists(p_skl):
+        summary = pd.read_csv(p_skl)
 
-    if not parts:
-        return None
+    if os.path.exists(p_pred):
+        preds = pd.read_csv(p_pred)
 
-    pred = pd.concat(parts, ignore_index=True)
-    # clean
-    pred["model"] = pred["model"].astype(str).str.strip()
-    for c in ["y_true", "y_pred"]:
-        pred[c] = pd.to_numeric(pred[c], errors="coerce")
-    pred = pred.dropna(subset=["y_true", "y_pred"])
-    # optional residuals
-    pred["residual"] = pred["y_true"] - pred["y_pred"]
-    pred["abs_error"] = np.abs(pred["residual"])
-    return pred
-
-def load_summary(out_dir: str) -> pd.DataFrame | None:
-    paths = [
-        os.path.join(out_dir, "model_summary_ALL.csv"),
-        os.path.join(out_dir, "model_summary_sklearn.csv"),
-    ]
-    for p in paths:
-        d = safe_read(p)
-        if d is not None and "model" in d.columns:
-            d["model"] = d["model"].astype(str).str.strip()
-            # ensure numeric cols
-            for c in ["RMSE_mean", "MAE_mean", "R2_mean"]:
-                if c in d.columns:
-                    d[c] = pd.to_numeric(d[c], errors="coerce")
-            return d
-    return None
-
-def pick_coord_cols(df: pd.DataFrame) -> tuple[str | None, str | None]:
-    # prefer UTM if exists
-    for x, y in [("X_UTM", "Y_UTM"), ("Lat", "Long"), ("Lat", "Lon"), ("Latitude", "Longitude")]:
-        if x in df.columns and y in df.columns:
-            return x, y
-    return None, None
+    return summary, preds
 
 
-# ----------------------------
-# Sidebar: inputs + navigation
-# ----------------------------
-st.sidebar.markdown("## 📍 Obesity Prediction")
+# ============================================================
+# Navigation state (so icon buttons can switch pages)
+# ============================================================
+NAV_PAGES = [
+    "Overview",
+    "Data & Spatial Blocks",
+    "Model Performance",
+    "Predictions & Errors",
+    "What-If Simulator",
+    "All Saved Figures",
+]
+if "page" not in st.session_state:
+    st.session_state.page = "Overview"
 
-data_path = st.sidebar.text_input(
-    "Data CSV path",
-    value="/Users/doreennoldajehu-appiah/Desktop/4TH_PAPER_2026/Data_Study_MetalsDor.csv"
-)
-out_dir = st.sidebar.text_input(
-    "Output folder (pipeline writes here)",
-    value="/Users/doreennoldajehu-appiah/Desktop/4TH_PAPER_2026"
-)
 
-st.sidebar.markdown("---")
+# ============================================================
+# Sidebar: inputs + nav + actions
+# ============================================================
+st.sidebar.markdown("## 🧭 Obesity Prediction")
+
+data_path = st.sidebar.text_input("Data CSV path", CFG.default_data_path)
+out_dir = st.sidebar.text_input("Output folder (pipeline writes here)", CFG.default_out_dir)
+
 drop_soil_symbol = st.sidebar.checkbox("Drop Soil_Symbol (optional)", value=True)
 
 st.sidebar.markdown("---")
-page = st.sidebar.radio(
-    "Navigation",
-    options=[
-        "Overview",
-        "Data & Spatial Blocks",
-        "Model Performance",
-        "Predictions & Errors",
-        "All Saved Figures",
-    ],
-    index=0
+st.sidebar.markdown("### Navigation")
+st.session_state.page = st.sidebar.radio(
+    "Go to",
+    NAV_PAGES,
+    index=NAV_PAGES.index(st.session_state.page),
+    label_visibility="collapsed",
 )
+page = st.session_state.page
 
 st.sidebar.markdown("---")
-run_btn = st.sidebar.button("🚀 Run / Re-run pipeline", use_container_width=True)
+run_clicked = st.sidebar.button("🚀 Run / Re-run pipeline", use_container_width=True)
+refresh_clicked = st.sidebar.button("🔄 Refresh dashboard", use_container_width=True)
 
-
-# ----------------------------
-# Run pipeline (button)
-# ----------------------------
-if run_btn:
-    with st.spinner("Running pipeline (spatial blocks → group CV → models → outputs)…"):
-        cfg = Config(
-            data_path=data_path,
-            out_dir=out_dir,
-            drop_soil_symbol=drop_soil_symbol,
-        )
-        outputs = run_pipeline(cfg)
-
-    st.session_state["pipeline_outputs"] = outputs
-    st.success("Pipeline finished and outputs were saved.")
-
-
-# ----------------------------
-# Load outputs (if available)
-# ----------------------------
-outputs = st.session_state.get("pipeline_outputs", None)
-summary = load_summary(out_dir)
-pred = load_predictions(out_dir)
-
-# Load raw data for mapping (optional)
-df_raw = safe_read(data_path)
-if df_raw is not None:
-    # normalize columns minimally (keep as-is, but enforce numeric coords if present)
-    xcol, ycol = pick_coord_cols(df_raw)
-    if xcol and ycol:
-        df_raw[xcol] = pd.to_numeric(df_raw[xcol], errors="coerce")
-        df_raw[ycol] = pd.to_numeric(df_raw[ycol], errors="coerce")
-
+if run_clicked:
+    if PIPELINE_AVAILABLE:
+        with st.spinner("Running pipeline..."):
+            pipeline_obesity.run_pipeline(data_path=data_path, out_dir=out_dir)
+        st.success("Pipeline complete.")
+    else:
+        st.warning("pipeline_obesity.run_pipeline() not found. Add pipeline_obesity.py with run_pipeline().")
 
 # ============================================================
-# Screen 1: Overview
+# Session state: load data + outputs
 # ============================================================
-if page == "Overview":
-    st.title("Predicting Census-Tract Obesity Prevalence")
-    st.markdown(
-        "This dashboard runs your **scale-aware spatial validation pipeline** and shows results with **interactive figures**."
+if "df" not in st.session_state:
+    st.session_state.df = None
+if "summary" not in st.session_state:
+    st.session_state.summary = None
+if "preds" not in st.session_state:
+    st.session_state.preds = None
+if "xcol" not in st.session_state:
+    st.session_state.xcol = None
+if "ycol" not in st.session_state:
+    st.session_state.ycol = None
+if "feature_cols" not in st.session_state:
+    st.session_state.feature_cols = []
+
+
+def refresh() -> None:
+    df = load_data(data_path)
+
+    xcol = first_existing_col(df, [CFG.x_utm, CFG.lon, "Longitude", "lon"])
+    ycol = first_existing_col(df, [CFG.y_utm, CFG.lat, "Latitude", "lat"])
+
+    # features present
+    feature_cols = [c for c in BASE_FEATURES if c in df.columns]
+    if drop_soil_symbol and "Soil_Symbol" in feature_cols:
+        feature_cols = [c for c in feature_cols if c != "Soil_Symbol"]
+
+    summary, preds = load_pipeline_outputs(out_dir)
+
+    st.session_state.df = df
+    st.session_state.summary = summary
+    st.session_state.preds = preds
+        # --- continue from here (still inside refresh()) ---
+
+    # Coordinates (choose UTM first, else Lat/Long)
+    st.session_state.xcol = first_existing_col(df, [CFG.x_utm, CFG.lon, "Longitude", "lon"])
+    st.session_state.ycol = first_existing_col(df, [CFG.y_utm, CFG.lat, "Latitude", "lat"])
+
+    # Features available in this dataset
+    feature_cols = [c for c in CFG.base_features if c in df.columns]
+    if drop_soil_symbol and "Soil_Symbol" in feature_cols:
+        feature_cols = [c for c in feature_cols if c != "Soil_Symbol"]
+
+    # Categorical columns used by the fallback What-If model
+    cat_cols = []
+    for c in ["Existing_Vegetation_Type_2010", "Soil_Symbol"]:
+        if c in feature_cols:
+            cat_cols.append(c)
+    if drop_soil_symbol and "Soil_Symbol" in cat_cols:
+        cat_cols = [c for c in cat_cols if c != "Soil_Symbol"]
+
+    st.session_state.feature_cols = feature_cols
+    st.session_state.cat_cols = cat_cols
+
+    # Fit fallback What-If model (fast, numpy only)
+    # Note: for *true* what-if using your best trained model, save/load best_model.pkl from pipeline.
+    df_fit = df.dropna(subset=[CFG.target_col]).copy()
+    st.session_state.ridge_model = ridge_fit_predict(
+        df=df_fit,
+        feature_cols=feature_cols,
+        target_col=CFG.target_col,
+        categorical_cols=cat_cols,
+        lam=10.0,
     )
 
-    c1, c2, c3, c4 = st.columns(4)
+    # Optional: spatial blocks (if coords exist)
+    blocks = None
+    if st.session_state.xcol and st.session_state.ycol:
+        blocks = build_spatial_blocks_kmeans(
+            df,
+            st.session_state.xcol,
+            st.session_state.ycol,
+            n_blocks=15,
+            seed=42
+        )
+    st.session_state.blocks = blocks
 
-    # KPIs
-    if summary is not None and len(summary) > 0 and "RMSE_mean" in summary.columns:
-        best = summary.sort_values("RMSE_mean").iloc[0]
-        with c1: kpi("Best model", str(best["model"]), "Lowest RMSE under spatial CV")
-        with c2: kpi("Best RMSE", f"{best['RMSE_mean']:.3f}", "Lower is better")
-        with c3: kpi("Best MAE", f"{best['MAE_mean']:.3f}" if "MAE_mean" in best else "—", "Lower is better")
-        with c4: kpi("Best R²", f"{best['R2_mean']:.3f}" if "R2_mean" in best else "—", "Higher is better")
-    else:
-        with c1: kpi("Pipeline status", "Not run", "Click “Run / Re-run pipeline”")
-        with c2: kpi("Outputs", "—")
-        with c3: kpi("Outputs", "—")
-        with c4: kpi("Outputs", "—")
+
+# ============================================================
+# Trigger refresh (if needed)
+# ============================================================
+if run_clicked or st.session_state.df is None:
+    with st.spinner("Loading data and preparing dashboard..."):
+        refresh()
+
+# Pull state into local vars
+df = st.session_state.df
+summary = st.session_state.summary
+preds = st.session_state.preds
+xcol = st.session_state.xcol
+ycol = st.session_state.ycol
+blocks = st.session_state.blocks
+ridge_model = st.session_state.ridge_model
+feature_cols = st.session_state.feature_cols
+cat_cols = st.session_state.cat_cols
+
+
+# ============================================================
+# Navigation state (clickable tiles + sidebar sync)
+# ============================================================
+NAV_PAGES = [
+    "Overview",
+    "Data & Spatial Blocks",
+    "Model Performance",
+    "Predictions & Errors",
+    "What-If Simulator",
+    "All Saved Figures",
+]
+
+if "page" not in st.session_state:
+    st.session_state.page = "Overview"
+
+st.sidebar.markdown("---")
+st.sidebar.markdown("### Navigation")
+
+# Keep sidebar navigation (for accessibility), but page can also be set by tiles
+st.session_state.page = st.sidebar.radio(
+    "Go to",
+    NAV_PAGES,
+    index=NAV_PAGES.index(st.session_state.page),
+    label_visibility="collapsed",
+)
+
+page = st.session_state.page
+
+
+# ============================================================
+# Header
+# ============================================================
+st.markdown("# Predicting Census-Tract Obesity Prevalence")
+st.markdown(
+    '<div class="small-muted">Scale-aware spatial validation • model comparison • interactive what-if exploration</div>',
+    unsafe_allow_html=True
+)
+st.markdown("---")
+
+
+# ============================================================
+# KPI extraction helper (from summary)
+# ============================================================
+def get_best_metrics(summary_df: Optional[pd.DataFrame]) -> Dict[str, str]:
+    out = {"model": "—", "rmse": "—", "mae": "—", "r2": "—"}
+    if summary_df is None or len(summary_df) == 0:
+        return out
+
+    s = summary_df.copy()
+
+    # normalize common column names
+    if "RMSE_mean" in s.columns:
+        s["RMSE_mean"] = pd.to_numeric(s["RMSE_mean"], errors="coerce")
+    if "MAE_mean" in s.columns:
+        s["MAE_mean"] = pd.to_numeric(s["MAE_mean"], errors="coerce")
+    if "R2_mean" in s.columns:
+        s["R2_mean"] = pd.to_numeric(s["R2_mean"], errors="coerce")
+
+    # sort by RMSE if available
+    if "RMSE_mean" in s.columns:
+        s = s.sort_values("RMSE_mean", ascending=True)
+
+    if "model" in s.columns and len(s) > 0:
+        out["model"] = str(s.iloc[0]["model"])
+    if "RMSE_mean" in s.columns and len(s) > 0 and pd.notna(s.iloc[0]["RMSE_mean"]):
+        out["rmse"] = f"{float(s.iloc[0]['RMSE_mean']):.2f}"
+    if "MAE_mean" in s.columns and len(s) > 0 and pd.notna(s.iloc[0]["MAE_mean"]):
+        out["mae"] = f"{float(s.iloc[0]['MAE_mean']):.2f}"
+    if "R2_mean" in s.columns and len(s) > 0 and pd.notna(s.iloc[0]["R2_mean"]):
+        out["r2"] = f"{float(s.iloc[0]['R2_mean']):.3f}"
+
+    return out
+
+
+# ============================================================
+# Pages
+# ============================================================
+if page == "Overview":
+    # ---------- KPI row (now readable + professional) ----------
+    best = get_best_metrics(summary)
+
+    c1, c2, c3, c4 = st.columns(4)
+    with c1:
+        nice_metric_card("🏆 Best model", best["model"], "Lowest RMSE under spatial CV")
+    with c2:
+        nice_metric_card("📉 Best RMSE", best["rmse"], "Lower is better")
+    with c3:
+        nice_metric_card("📉 Best MAE", best["mae"], "Lower is better")
+    with c4:
+        nice_metric_card("📈 Best R²", best["r2"], "Higher is better")
+
+    st.markdown("")
+
+    # ---------- Clickable colorful navigation tiles ----------
+    st.markdown("### Quick actions")
+a, b, c = st.columns(3)
+
+with a:
+    if st.button("🗺️ Spatial blocks", key="go_blocks", use_container_width=True):
+        st.session_state.page = "Data & Spatial Blocks"
+        st.rerun()
+
+with b:
+    if st.button("📊 Model performance", key="go_perf", use_container_width=True):
+        st.session_state.page = "Model Performance"
+        st.rerun()
+
+with c:
+    if st.button("🎛️ What-if simulator", key="go_whatif", use_container_width=True):
+        st.session_state.page = "What-If Simulator"
+        st.rerun()
+        st.markdown("</div>", unsafe_allow_html=True)
 
     st.markdown("---")
 
-    st.subheader("What you can do here")
-    st.markdown(
-        "- Run the full pipeline from the sidebar\n"
-        "- Inspect spatial blocks and obesity patterns\n"
-        "- Compare models under **group (spatial) cross-validation**\n"
-        "- Explore prediction errors and model behavior interactively\n"
-        "- View every saved figure the pipeline generated\n"
-    )
-
-    if outputs:
-        st.subheader("Latest pipeline output folders")
-        st.code(f"Figures: {outputs.get('fig_dir','')}\nTables: {outputs.get('tab_dir','')}\nSummary: {outputs.get('summary_all','')}")
-
-
-# ============================================================
-# Screen 2: Data & Spatial Blocks
-# ============================================================
-elif page == "Data & Spatial Blocks":
-    st.title("Data & Spatial Blocks")
-
-    if df_raw is None:
-        st.warning("Could not load your data CSV. Check the path in the sidebar.")
-        st.stop()
-
-    xcol, ycol = pick_coord_cols(df_raw)
-    if not xcol or not ycol:
-        st.warning("No coordinate columns found (expected X_UTM/Y_UTM or Lat/Long).")
-        st.stop()
-
-    # If pipeline created spatial_block, show it; otherwise show raw points
-    if "spatial_block" in df_raw.columns:
-        st.caption("Showing points colored by spatial block.")
-        color_col = "spatial_block"
-    else:
-        st.caption("No spatial_block column in the raw CSV. After running the pipeline, blocks are created inside the pipeline dataset.")
-        color_col = None
-
-    # Interactive map with pydeck (works best with Lat/Long)
-    # If UTM exists, we still plot as scatter in x/y (not a basemap), but pydeck requires lat/lon for basemap.
-    is_latlon = (xcol.lower().startswith("lat") and ycol.lower().startswith("long")) or (xcol == "Lat" and ycol in ["Long", "Lon"])
-
-    left, right = st.columns([1.1, 0.9], gap="large")
+    # ---------- Snapshot ----------
+    left, right = st.columns([1.2, 1])
 
     with left:
-        st.subheader("Interactive scatter")
-        if is_latlon:
-            plot_df = df_raw[[xcol, ycol]].copy()
-            plot_df = plot_df.dropna()
-            plot_df.rename(columns={xcol: "lat", ycol: "lon"}, inplace=True)
-            if color_col:
-                plot_df[color_col] = df_raw.loc[plot_df.index, color_col].astype(str)
-
-            layer = pdk.Layer(
-                "ScatterplotLayer",
-                data=plot_df,
-                get_position='[lon, lat]',
-                get_radius=35,
-                pickable=True,
-                auto_highlight=True,
-                get_fill_color=[200, 30, 30, 120] if not color_col else None,
-            )
-            view_state = pdk.ViewState(latitude=float(plot_df["lat"].mean()), longitude=float(plot_df["lon"].mean()), zoom=10)
-            st.pydeck_chart(pdk.Deck(layers=[layer], initial_view_state=view_state, tooltip={"text": "{lat}, {lon}"}))
-        else:
-            # UTM: use Plotly scatter (interactive zoom/pan)
-            d = df_raw[[xcol, ycol]].copy()
-            d = d.dropna()
-            if color_col:
-                d[color_col] = df_raw.loc[d.index, color_col].astype(str)
-                fig = px.scatter(d, x=xcol, y=ycol, color=color_col, opacity=0.6, title="UTM scatter (colored by block)")
-            else:
-                fig = px.scatter(d, x=xcol, y=ycol, opacity=0.6, title="UTM scatter")
-            fig.update_layout(height=520, legend_title_text="Block" if color_col else None)
-            st.plotly_chart(fig, use_container_width=True)
+        st.markdown("### Data preview")
+        st.dataframe(df.head(12), use_container_width=True)
 
     with right:
-        st.subheader("Quick data checks")
-        st.write(f"Rows: **{len(df_raw):,}**")
-        st.write(f"Coordinate columns: **{xcol}**, **{ycol}**")
-
-        target = "OBESITY_CrudePrev"
-        if target in df_raw.columns:
-            tmp = pd.to_numeric(df_raw[target], errors="coerce").dropna()
-            if len(tmp) > 0:
-                fig = px.histogram(tmp, nbins=30, title="Obesity prevalence distribution")
-                fig.update_layout(height=260)
-                st.plotly_chart(fig, use_container_width=True)
-
-        # Show sample
-        st.markdown("**Preview (top 30 rows):**")
-        st.dataframe(df_raw.head(30), use_container_width=True)
-
-
-# ============================================================
-# Screen 3: Model Performance
-# ============================================================
-elif page == "Model Performance":
-    st.title("Model Performance (Spatial Cross-Validation)")
-
-    if summary is None or len(summary) == 0:
-        st.warning("No model summary found yet. Run the pipeline from the sidebar.")
-        st.stop()
-
-    summary = summary.dropna(subset=["RMSE_mean"]).sort_values("RMSE_mean")
-    best_model = summary.iloc[0]["model"]
-
-    st.markdown(f"**Best model:** `{best_model}` (lowest RMSE)")
-
-    c1, c2 = st.columns([1.1, 0.9], gap="large")
-
-    with c1:
-        fig = px.bar(
-            summary,
-            x="model",
-            y="RMSE_mean",
-            title="RMSE ranking (lower is better)",
-            hover_data=["MAE_mean", "R2_mean"] if "MAE_mean" in summary.columns and "R2_mean" in summary.columns else None,
-        )
-        fig.update_layout(height=520, xaxis_tickangle=-35)
+        st.markdown("### Outcome distribution")
+        y = pd.to_numeric(df[CFG.target_col], errors="coerce").dropna()
+        fig = px.histogram(y, nbins=25, title="")
+        fig.update_layout(template="plotly_dark", height=360, margin=dict(l=20, r=20, t=20, b=20))
         st.plotly_chart(fig, use_container_width=True)
 
-    with c2:
-        # MAE vs RMSE bubble + R² color
-        if "MAE_mean" in summary.columns and "R2_mean" in summary.columns:
-            fig2 = px.scatter(
-                summary,
-                x="RMSE_mean",
-                y="MAE_mean",
-                color="R2_mean",
-                size=np.clip(summary["R2_mean"].fillna(0.0), 0.01, None),
-                hover_name="model",
-                title="Trade-off: MAE vs RMSE (color = R²)",
-            )
-            fig2.update_layout(height=520)
-            st.plotly_chart(fig2, use_container_width=True)
-        else:
-            st.info("MAE_mean / R2_mean not found in the summary file.")
 
-    st.markdown("### Summary table")
-    st.dataframe(summary, use_container_width=True)
+elif page == "Data & Spatial Blocks":
+    st.markdown("## Data & Spatial Blocks")
 
-
-# ============================================================
-# Screen 4: Predictions & Errors
-# ============================================================
-elif page == "Predictions & Errors":
-    st.title("Predictions & Errors (Out-of-Fold)")
-
-    if pred is None or len(pred) == 0:
-        st.warning("No fold prediction files found. Ensure save_fold_predictions=True and re-run the pipeline.")
-        st.stop()
-
-    model_list = sorted(pred["model"].unique().tolist())
-    colA, colB = st.columns([0.55, 0.45])
-    with colA:
-        model_sel = st.selectbox("Choose model", model_list, index=0)
-    with colB:
-        show_points = st.slider("Max points to plot", 1000, 50000, 8000, step=1000)
-
-    d = pred[pred["model"] == model_sel].copy()
-    if len(d) > show_points:
-        d = d.sample(show_points, random_state=42)
-
-    c1, c2 = st.columns(2, gap="large")
-
-    with c1:
-        fig = px.scatter(
-            d,
-            x="y_true",
-            y="y_pred",
-            title=f"Predicted vs Observed — {model_sel}",
-            opacity=0.5,
-        )
-        # 45-degree line
-        mn = float(min(d["y_true"].min(), d["y_pred"].min()))
-        mx = float(max(d["y_true"].max(), d["y_pred"].max()))
-        fig.add_trace(go.Scatter(x=[mn, mx], y=[mn, mx], mode="lines", name="Perfect prediction"))
-        fig.update_layout(height=520)
-        st.plotly_chart(fig, use_container_width=True)
-
-    with c2:
-        fig2 = px.histogram(
-            d,
-            x="residual",
-            nbins=40,
-            title="Residual distribution (y_true − y_pred)",
-        )
-        fig2.update_layout(height=520)
-        st.plotly_chart(fig2, use_container_width=True)
-
-    st.markdown("### Error by fold (if fold column exists)")
-    if "fold" in pred.columns:
-        fold_df = pred[pred["model"] == model_sel].copy()
-        fold_df["fold"] = pd.to_numeric(fold_df["fold"], errors="coerce")
-        fold_df = fold_df.dropna(subset=["fold"])
-        fold_stats = fold_df.groupby("fold").agg(
-            RMSE=("residual", lambda r: float(np.sqrt(np.mean(np.square(r))))),
-            MAE=("abs_error", "mean"),
-            N=("abs_error", "size"),
-        ).reset_index()
-
-        fig3 = px.line(fold_stats, x="fold", y="RMSE", markers=True, title="RMSE by fold")
-        fig3.update_layout(height=380)
-        st.plotly_chart(fig3, use_container_width=True)
-
-        st.dataframe(fold_stats, use_container_width=True)
+    if xcol is None or ycol is None:
+        st.warning("No coordinate columns found. Add X_UTM/Y_UTM (preferred) or Lat/Long to enable spatial plots.")
     else:
-        st.info("No fold column found in prediction files.")
+        dd = df.copy()
+        if blocks is not None:
+            dd["spatial_block"] = blocks.values
+
+        tab1, tab2 = st.tabs(["Spatial blocks", "Outcome gradient"])
+
+        with tab1:
+            fig = px.scatter(
+                dd,
+                x=xcol, y=ycol,
+                color="spatial_block" if "spatial_block" in dd.columns else None,
+                hover_data=[CFG.id_col] if CFG.id_col in dd.columns else None,
+                title="Points colored by spatial block",
+            )
+            fig.update_layout(template="plotly_dark", height=650, margin=dict(l=20, r=20, t=60, b=20))
+            st.plotly_chart(fig, use_container_width=True)
+
+        with tab2:
+            fig = px.scatter(
+                dd,
+                x=xcol, y=ycol,
+                color=CFG.target_col,
+                color_continuous_scale="Viridis",
+                hover_data=[CFG.id_col] if CFG.id_col in dd.columns else None,
+                title="Points colored by obesity prevalence",
+            )
+            fig.update_layout(template="plotly_dark", height=650, margin=dict(l=20, r=20, t=60, b=20))
+            st.plotly_chart(fig, use_container_width=True)
+
+
+elif page == "Model Performance":
+    st.markdown("## Model Performance")
+
+    if summary is None:
+        st.info("No model summary found in the output folder yet.")
+    else:
+        s = summary.copy()
+        for col in ["RMSE_mean", "MAE_mean", "R2_mean"]:
+            if col in s.columns:
+                s[col] = pd.to_numeric(s[col], errors="coerce")
+
+        st.dataframe(s, use_container_width=True)
+
+        c1, c2 = st.columns([1.2, 1])
+
+        with c1:
+            if "model" in s.columns and "RMSE_mean" in s.columns:
+                ss = s.dropna(subset=["RMSE_mean"]).sort_values("RMSE_mean", ascending=True)
+                fig = px.bar(ss, x="model", y="RMSE_mean", title="RMSE ranking (spatial CV)")
+                fig.update_layout(template="plotly_dark", height=460, margin=dict(l=20, r=20, t=60, b=20))
+                fig.update_xaxes(tickangle=35)
+                st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.warning("Expected columns: model, RMSE_mean")
+
+        with c2:
+            if all(c in s.columns for c in ["MAE_mean", "R2_mean", "model"]):
+                ss = s.dropna(subset=["MAE_mean", "R2_mean"])
+                fig = px.scatter(ss, x="MAE_mean", y="R2_mean", text="model", title="MAE vs R² (spatial CV)")
+                fig.update_traces(textposition="top center")
+                fig.update_layout(template="plotly_dark", height=460, margin=dict(l=20, r=20, t=60, b=20))
+                st.plotly_chart(fig, use_container_width=True)
+            else:
+                st.warning("Expected columns: model, MAE_mean, R2_mean")
+
+
+elif page == "Predictions & Errors":
+    st.markdown("## Predictions & Errors")
+
+    if preds is None:
+        st.info("No CV prediction file found in the output folder yet.")
+    else:
+        p = preds.copy()
+        p["y_true"] = pd.to_numeric(p["y_true"], errors="coerce")
+        p["y_pred"] = pd.to_numeric(p["y_pred"], errors="coerce")
+        p = p.dropna(subset=["y_true", "y_pred"])
+        p["error"] = p["y_pred"] - p["y_true"]
+        p["abs_error"] = p["error"].abs()
+
+        left, right = st.columns(2)
+
+        with left:
+            fig = px.scatter(
+                p, x="y_true", y="y_pred",
+                color="model" if "model" in p.columns else None,
+                title="Predicted vs Observed",
+            )
+            lo = float(min(p["y_true"].min(), p["y_pred"].min()))
+            hi = float(max(p["y_true"].max(), p["y_pred"].max()))
+            fig.add_trace(go.Scatter(x=[lo, hi], y=[lo, hi], mode="lines", name="Ideal", line=dict(dash="dash")))
+            fig.update_layout(template="plotly_dark", height=560, margin=dict(l=20, r=20, t
+                        fig.update_layout(
+                template="plotly_dark",
+                height=560,
+                margin=dict(l=20, r=20, t=70, b=20),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+            )
+            st.plotly_chart(fig, use_container_width=True)
+
+        with right:
+            # -----------------------------
+            # Error distribution histogram
+            # -----------------------------
+            fig = px.histogram(
+                p,
+                x="error",
+                color="model" if "model" in p.columns else None,
+                barmode="overlay",
+                title="Prediction Error Distribution (y_pred − y_true)",
+                opacity=0.75
+            )
+
+            fig.update_layout(
+                template="plotly_dark",
+                height=560,
+                margin=dict(l=20, r=20, t=70, b=20),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+            )
+
+            st.plotly_chart(fig, use_container_width=True)
+
+        # -----------------------------
+        # Largest Errors Table
+        # -----------------------------
+        st.markdown("### 🔍 Largest Absolute Errors")
+
+        p["abs_error"] = p["error"].abs()
+
+        display_cols = [
+            c for c in [
+                "model",
+                CFG.id_col,
+                "fold",
+                "y_true",
+                "y_pred",
+                "error",
+                "abs_error"
+            ] if c in p.columns
+        ]
+
+        top_errors = (
+            p.sort_values("abs_error", ascending=False)
+             .head(25)[display_cols]
+        )
+
+        st.dataframe(top_errors, use_container_width=True)
 
 
 # ============================================================
-# Screen 5: All Saved Figures
+# ALL SAVED FIGURES PAGE
 # ============================================================
 elif page == "All Saved Figures":
-    st.title("All Saved Figures (from pipeline)")
 
-    fig_dir = os.path.join(out_dir, "figures")
-    pngs = list_pngs(fig_dir)
+    st.markdown("## 🖼️ All Saved Figures")
 
-    if not pngs:
-        st.warning("No .png figures found yet. Run the pipeline first.")
-        st.stop()
+    fig_dir = os.path.join(out_dir, CFG.figures_dir)
 
-    st.caption(f"Found **{len(pngs)}** figure files in: {fig_dir}")
+    if not os.path.isdir(fig_dir):
+        st.info(f"No figures folder found at: {fig_dir}")
+    else:
+        imgs = sorted([
+            f for f in os.listdir(fig_dir)
+            if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))
+        ])
 
-    # Display in a responsive grid
-    cols = st.columns(2, gap="large")
-    for i, f in enumerate(pngs):
-        with cols[i % 2]:
-            st.image(f, caption=os.path.basename(f), use_container_width=True)
+        st.markdown(
+            f"<span class='chip'>Folder</span> "
+            f"<span class='chip'>{fig_dir}</span> "
+            f"<span class='chip'>Images: {len(imgs)}</span>",
+            unsafe_allow_html=True,
+        )
+
+        st.write("")
+
+        if len(imgs) == 0:
+            st.warning("No images found. Ensure your pipeline saves figures to the figures folder.")
+        else:
+            # Search bar
+            search_query = st.text_input(
+                "Search figure names",
+                value="",
+                placeholder="e.g., rmse, spatial, errors..."
+            )
+
+            filtered_imgs = imgs
+            if search_query.strip():
+                filtered_imgs = [
+                    f for f in imgs
+                    if search_query.lower() in f.lower()
+                ]
+
+            # Grid layout
+            cols = st.columns(3)
+
+            for i, name in enumerate(filtered_imgs):
+                img_path = os.path.join(fig_dir, name)
+
+                with cols[i % 3]:
+                    st.markdown('<div class="card">', unsafe_allow_html=True)
+                    st.markdown(f"**{name}**")
+                    st.image(img_path, use_container_width=True)
+
+                    with open(img_path, "rb") as f:
+                        st.download_button(
+                            label="⬇️ Download",
+                            data=f,
+                            file_name=name,
+                            mime="image/png" if name.lower().endswith(".png") else "image/jpeg",
+                            use_container_width=True,
+                        )
+
+                    st.markdown("</div>", unsafe_allow_html=True)
+
+
+# ============================================================
+# FOOTER
+# ============================================================
+st.markdown("---")
+st.markdown(
+    """
+    <div class="small-muted">
+    ✔ Professional UI with high-contrast KPI cards<br>
+    ✔ Clickable colorful navigation tiles<br>
+    ✔ Interactive error analysis<br>
+    ✔ Structured layout for advisor presentation<br><br>
+    💡 To enable true What-If real-time predictions,
+    save <b>best_model.pkl</b> and <b>model_metadata.json</b>
+    from your pipeline.
+    </div>
+    """,
+    unsafe_allow_html=True
+)
